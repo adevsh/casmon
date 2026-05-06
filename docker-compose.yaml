@@ -1,0 +1,166 @@
+services:
+  loki:
+    image: grafana/loki:3.0.0
+    container_name: loki
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    # Override Docker Desktop proxy injection — Loki's Go gRPC client otherwise routes
+    # internal Docker network traffic through the system proxy (myproxy.com), which fails.
+    environment:
+      NO_PROXY: "127.0.0.1,localhost,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+      no_proxy: "127.0.0.1,localhost,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+    networks:
+      - casmon-network
+
+  promtail:
+    image: grafana/promtail:3.0.0
+    container_name: promtail
+    command: ["-config.file=/etc/promtail/config.yaml"]
+    depends_on:
+      loki:
+        condition: service_started
+      cassandra-1:
+        condition: service_started
+      cassandra-2:
+        condition: service_started
+      cassandra-3:
+        condition: service_started
+    volumes:
+      - ./promtail-config.yaml:/etc/promtail/config.yaml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - casmon-network
+
+  cassandra-1:
+    image: cassandra:5.0
+    container_name: cassandra-1
+    hostname: cassandra-1
+    mem_limit: 1g
+    mem_swappiness: 0
+    logging:
+      driver: json-file
+      options:
+        tag: "{{.Name}}|"
+    environment:
+      CASSANDRA_CLUSTER_NAME: crossql
+      CASSANDRA_DC: dc1
+      CASSANDRA_RACK: rack1
+      CASSANDRA_SEEDS: cassandra-1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      LOCAL_JMX: "no"
+      MAX_HEAP_SIZE: 256M
+      HEAP_NEWSIZE: 64M
+      # JVM_EXTRA_OPTS is appended last in cassandra-env.sh, so this -D overrides the
+      # authenticate=true that LOCAL_JMX=no sets earlier in the script.
+      # This removes the need for a jmxremote.password file mount.
+      JVM_EXTRA_OPTS: "-Dcom.sun.management.jmxremote.authenticate=false"
+    healthcheck:
+      # bootstrapped=COMPLETED proves the node has fully joined the ring and gossip is running.
+      # DESCRIBE KEYSPACES is insufficient: CQL can start before the gossip listener on port 7000 is ready.
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT bootstrapped FROM system.local' 2>/dev/null | grep -q COMPLETED || exit 1"]
+      interval: 20s
+      timeout: 15s
+      retries: 15
+      start_period: 90s
+    ports:
+      - "9042:9042"
+      - "7199:7199"
+    volumes:
+      - cassandra_1_data:/var/lib/cassandra
+    networks:
+      - casmon-network
+
+  cassandra-2:
+    image: cassandra:5.0
+    container_name: cassandra-2
+    hostname: cassandra-2
+    restart: on-failure:3
+    mem_limit: 1g
+    mem_swappiness: 0
+    logging:
+      driver: json-file
+      options:
+        tag: "{{.Name}}|"
+    depends_on:
+      cassandra-1:
+        condition: service_healthy
+    environment:
+      CASSANDRA_CLUSTER_NAME: crossql
+      CASSANDRA_DC: dc1
+      CASSANDRA_RACK: rack1
+      CASSANDRA_SEEDS: cassandra-1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      LOCAL_JMX: "no"
+      MAX_HEAP_SIZE: 256M
+      HEAP_NEWSIZE: 64M
+      JVM_EXTRA_OPTS: "-Dcom.sun.management.jmxremote.authenticate=false"
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT bootstrapped FROM system.local' 2>/dev/null | grep -q COMPLETED || exit 1"]
+      interval: 20s
+      timeout: 15s
+      retries: 15
+      start_period: 120s
+    ports:
+      - "9043:9042"
+      - "7200:7199"
+    volumes:
+      - cassandra_2_data:/var/lib/cassandra
+    networks:
+      - casmon-network
+
+  cassandra-3:
+    image: cassandra:5.0
+    container_name: cassandra-3
+    hostname: cassandra-3
+    restart: on-failure:3
+    mem_limit: 1g
+    mem_swappiness: 0
+    logging:
+      driver: json-file
+      options:
+        tag: "{{.Name}}|"
+    depends_on:
+      cassandra-2:
+        condition: service_healthy
+    environment:
+      CASSANDRA_CLUSTER_NAME: crossql
+      CASSANDRA_DC: dc1
+      CASSANDRA_RACK: rack1
+      CASSANDRA_SEEDS: cassandra-1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      LOCAL_JMX: "no"
+      MAX_HEAP_SIZE: 256M
+      HEAP_NEWSIZE: 64M
+      JVM_EXTRA_OPTS: "-Dcom.sun.management.jmxremote.authenticate=false"
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT bootstrapped FROM system.local' 2>/dev/null | grep -q COMPLETED || exit 1"]
+      interval: 20s
+      timeout: 15s
+      retries: 15
+      start_period: 150s
+    ports:
+      - "9044:9042"
+      - "7201:7199"
+    volumes:
+      - cassandra_3_data:/var/lib/cassandra
+    networks:
+      - casmon-network
+
+volumes:
+  loki_data:
+    driver: local
+  cassandra_1_data:
+    driver: local
+  cassandra_2_data:
+    driver: local
+  cassandra_3_data:
+    driver: local
+
+networks:
+  casmon-network:
+    driver: bridge
